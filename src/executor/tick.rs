@@ -1,8 +1,9 @@
 //! Tick management - gametime queries, stepping, and sprinting
 
 use crate::bot::TestBot;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
+use std::time::{Duration, Instant};
 
 // Constants for tick timing
 pub const CHAT_DRAIN_TIMEOUT_MS: u64 = 10;
@@ -11,6 +12,27 @@ pub const GAMETIME_QUERY_TIMEOUT_SECS: u64 = 5;
 pub const TICK_STEP_TIMEOUT_SECS: u64 = 5;
 pub const SPRINT_TIMEOUT_SECS: u64 = 30;
 pub const MIN_RETRY_DELAY_MS: u64 = 200;
+
+fn verify_tick_advancement(before: u64, after: u64, requested: u32) -> Result<()> {
+    let advanced = after.checked_sub(before).ok_or_else(|| {
+        anyhow::anyhow!(
+            "incorrect tick advancement: game time moved backwards from {before} to {after}"
+        )
+    })?;
+    let requested = u64::from(requested);
+    if advanced == requested {
+        return Ok(());
+    }
+
+    let kind = if advanced < requested {
+        "incomplete"
+    } else {
+        "incorrect"
+    };
+    anyhow::bail!(
+        "{kind} tick advancement: requested {requested}, advanced {advanced} (game time {before} -> {after})"
+    )
+}
 
 /// Drain old chat messages from the bot's queue
 pub fn drain_chat_messages(bot: &mut TestBot) {
@@ -79,7 +101,11 @@ pub fn wait_for_step(bot: &mut TestBot, reason: &str) -> Result<bool> {
 
 /// Query the current game time from the server
 /// Returns the game time in ticks
-pub fn query_gametime(bot: &mut TestBot) -> Result<u32> {
+pub fn query_gametime(bot: &mut TestBot) -> Result<u64> {
+    query_gametime_timeout(bot, Duration::from_secs(GAMETIME_QUERY_TIMEOUT_SECS))
+}
+
+fn query_gametime_timeout(bot: &mut TestBot, timeout: Duration) -> Result<u64> {
     // Clear any pending chat messages
     drain_chat_messages(bot);
 
@@ -87,12 +113,13 @@ pub fn query_gametime(bot: &mut TestBot) -> Result<u32> {
     bot.send_command("time query gametime")?;
 
     // Wait for response: "The time is <number>"
-    let timeout = std::time::Duration::from_secs(GAMETIME_QUERY_TIMEOUT_SECS);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
     while start.elapsed() < timeout {
+        bot.ensure_connected("game time query")?;
+        let remaining = timeout.saturating_sub(start.elapsed());
         if let Some((_, message)) =
-            bot.recv_chat_timeout(std::time::Duration::from_millis(CHAT_POLL_TIMEOUT_MS))
+            bot.recv_chat_timeout(remaining.min(Duration::from_millis(CHAT_POLL_TIMEOUT_MS)))
         {
             // Look for "The time is" message
             if message.contains("The game time is") {
@@ -103,7 +130,7 @@ pub fn query_gametime(bot: &mut TestBot) -> Result<u32> {
                         .chars()
                         .filter(|c| c.is_ascii_digit())
                         .collect::<String>();
-                    if let Ok(time) = time_clean.parse::<u32>() {
+                    if let Ok(time) = time_clean.parse::<u64>() {
                         return Ok(time);
                     }
                 }
@@ -114,6 +141,37 @@ pub fn query_gametime(bot: &mut TestBot) -> Result<u32> {
     anyhow::bail!("Failed to query game time: timeout waiting for response")
 }
 
+fn wait_for_tick_advancement(
+    bot: &mut TestBot,
+    before: u64,
+    requested: u32,
+    timeout: Duration,
+) -> Result<u64> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!(
+                "incomplete tick advancement: requested {requested}, game time did not advance far enough from {before} before timeout"
+            );
+        }
+
+        let after = query_gametime_timeout(
+            bot,
+            remaining.min(Duration::from_secs(GAMETIME_QUERY_TIMEOUT_SECS)),
+        )?;
+        let Some(advanced) = after.checked_sub(before) else {
+            verify_tick_advancement(before, after, requested)?;
+            unreachable!();
+        };
+        if advanced < u64::from(requested) {
+            continue;
+        }
+        verify_tick_advancement(before, after, requested)?;
+        return Ok(after);
+    }
+}
+
 /// Step a single tick using /tick step and verify completion
 /// Returns the time taken in ms
 pub fn step_tick(bot: &mut TestBot, verbose: bool) -> Result<u64> {
@@ -122,62 +180,63 @@ pub fn step_tick(bot: &mut TestBot, verbose: bool) -> Result<u64> {
     let start = std::time::Instant::now();
     // First acknowledge that the server processed the command, then verify the
     // scheduled tick itself completed by observing game time advance.
-    bot.send_command_synced("tick step")?;
+    bot.send_command_synced("tick step 1")?;
 
-    // Each game-time query blocks until its server response arrives, so no polling
-    // delay is needed between verification attempts.
-    let timeout = std::time::Duration::from_secs(TICK_STEP_TIMEOUT_SECS);
-    let poll_start = std::time::Instant::now();
-
-    loop {
-        let after = query_gametime(bot)?;
-
-        if after > before {
-            bot.sync_client_world()?;
-            let elapsed = start.elapsed().as_millis() as u64;
-            if verbose {
-                println!(
-                    "    {} Stepped 1 tick (verified: {} -> {}) in {} ms",
-                    "→".dimmed(),
-                    before,
-                    after,
-                    elapsed
-                );
-            }
-            return Ok(elapsed);
-        }
-
-        if poll_start.elapsed() >= timeout {
-            anyhow::bail!("Tick step verification timeout: game time did not advance");
-        }
+    let after =
+        wait_for_tick_advancement(bot, before, 1, Duration::from_secs(TICK_STEP_TIMEOUT_SECS))?;
+    bot.sync_client_world()?;
+    let elapsed = start.elapsed().as_millis() as u64;
+    if verbose {
+        println!(
+            "    {} Stepped 1 tick (verified: {} -> {}) in {} ms",
+            "→".dimmed(),
+            before,
+            after,
+            elapsed
+        );
     }
+    Ok(elapsed)
 }
 
 /// Sprint ticks and capture the time taken from server output
 /// Returns the ms per tick from the server's sprint completion message
 /// NOTE: Accounts for Minecraft's off-by-one bug where "tick sprint N" executes N+1 ticks
 pub fn sprint_ticks(bot: &mut TestBot, ticks: u32, verbose: bool) -> Result<u64> {
+    let ticks_to_request = ticks
+        .checked_sub(1)
+        .context("tick sprint requires at least one requested tick")?;
+    sprint_ticks_with_command(bot, ticks, ticks_to_request, verbose)
+}
+
+fn sprint_ticks_with_command(
+    bot: &mut TestBot,
+    expected_ticks: u32,
+    command_ticks: u32,
+    verbose: bool,
+) -> Result<u64> {
     // Clear any pending chat messages
     drain_chat_messages(bot);
 
-    // Account for Minecraft's off-by-one bug: "tick sprint N" executes N+1 ticks
-    // So to execute `ticks` ticks, we request ticks-1
-    let ticks_to_request = ticks - 1;
+    let before = query_gametime(bot)?;
 
     // Send the sprint command
-    bot.send_command(&format!("tick sprint {}", ticks_to_request))?;
+    bot.send_command_synced(&format!("tick sprint {command_ticks}"))?;
 
     // Wait for the "Sprint completed" message
     // Server message format: "Sprint completed with X ticks per second, or Y ms per tick"
-    let timeout = std::time::Duration::from_secs(SPRINT_TIMEOUT_SECS);
-    let start = std::time::Instant::now();
+    let timeout = Duration::from_secs(SPRINT_TIMEOUT_SECS);
+    let start = Instant::now();
 
     while start.elapsed() < timeout {
+        bot.ensure_connected("tick sprint completion acknowledgement")?;
+        let remaining = timeout.saturating_sub(start.elapsed());
         if let Some((_, message)) =
-            bot.recv_chat_timeout(std::time::Duration::from_millis(CHAT_POLL_TIMEOUT_MS))
+            bot.recv_chat_timeout(remaining.min(Duration::from_millis(CHAT_POLL_TIMEOUT_MS)))
         {
             // Look for "Sprint completed" message
             if message.contains("Sprint completed") {
+                let after = query_gametime(bot)?;
+                verify_tick_advancement(before, after, expected_ticks)?;
                 bot.sync_client_world()?;
                 // Try to extract ms per tick
                 // Format: "... or X ms per tick"
@@ -190,19 +249,19 @@ pub fn sprint_ticks(bot: &mut TestBot, ticks: u32, verbose: bool) -> Result<u64>
                         println!(
                             "    {} Sprint {} ticks completed in {} ms per tick",
                             "⚡".dimmed(),
-                            ticks,
+                            expected_ticks,
                             ms_rounded
                         );
                     }
                     // Return total time: ms per tick * number of ticks
-                    return Ok(ms_rounded * ticks as u64);
+                    return Ok(ms_rounded * u64::from(expected_ticks));
                 }
                 // If we found the message but couldn't parse, use default
                 if verbose {
                     println!(
                         "    {} Sprint {} ticks completed (timing not parsed)",
                         "⚡".dimmed(),
-                        ticks
+                        expected_ticks
                     );
                 }
                 return Ok(MIN_RETRY_DELAY_MS);
@@ -210,5 +269,88 @@ pub fn sprint_ticks(bot: &mut TestBot, ticks: u32, verbose: bool) -> Result<u64>
         }
     }
 
-    anyhow::bail!("Sprint verification timeout: no completion message for {ticks} ticks")
+    anyhow::bail!(
+        "timed out waiting for tick sprint completion acknowledgement for {expected_ticks} ticks"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_tick_advancement_passes() {
+        verify_tick_advancement(100, 120, 20).unwrap();
+    }
+
+    #[test]
+    fn incomplete_tick_advancement_fails_with_expected_reason() {
+        let error = verify_tick_advancement(100, 119, 20).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "incomplete tick advancement: requested 20, advanced 19 (game time 100 -> 119)"
+        );
+    }
+
+    #[test]
+    fn incorrect_tick_advancement_fails_with_expected_reason() {
+        let error = verify_tick_advancement(100, 121, 20).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "incorrect tick advancement: requested 20, advanced 21 (game time 100 -> 121)"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FLINTMC_TEST_SERVER to point at an operator-enabled Minecraft server"]
+    fn real_server_tick_completion_is_red_and_green() -> Result<()> {
+        let server = std::env::var("FLINTMC_TEST_SERVER")
+            .context("FLINTMC_TEST_SERVER must name the live integration server")?;
+        let mut bot = TestBot::new();
+        bot.connect(&server)?;
+        bot.send_command_synced("tick freeze")?;
+
+        let result = (|| {
+            step_tick(&mut bot, false)?;
+            sprint_ticks(&mut bot, 5, false)?;
+
+            let incorrect = sprint_ticks_with_command(&mut bot, 5, 5, false)
+                .err()
+                .context("over-advancement unexpectedly passed")?;
+            anyhow::ensure!(
+                incorrect
+                    .to_string()
+                    .contains("incorrect tick advancement: requested 5, advanced 6"),
+                "unexpected over-advancement error: {incorrect:#}"
+            );
+
+            let incomplete = sprint_ticks_with_command(&mut bot, 5, 3, false)
+                .err()
+                .context("under-advancement unexpectedly passed")?;
+            anyhow::ensure!(
+                incomplete
+                    .to_string()
+                    .contains("incomplete tick advancement: requested 5, advanced 4"),
+                "unexpected under-advancement error: {incomplete:#}"
+            );
+
+            bot.send_command_synced("tick unfreeze")?;
+            let disconnected = bot
+                .send_command_synced("kick flintmc_testbot Flint tick disconnect control")
+                .err()
+                .context("self-kick acknowledgement unexpectedly passed")?;
+            anyhow::ensure!(
+                disconnected
+                    .to_string()
+                    .contains("server disconnected while waiting for command acknowledgement"),
+                "unexpected disconnect error: {disconnected:#}"
+            );
+            Ok(())
+        })();
+
+        if result.is_err() {
+            let _ = bot.send_command("tick unfreeze");
+        }
+        result
+    }
 }

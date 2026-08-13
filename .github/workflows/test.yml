@@ -157,6 +157,12 @@ jobs:
     - name: Build FlintMC
       run: cargo build
 
+    - name: Run real-server tick completion controls
+      env:
+        FLINTMC_TEST_SERVER: localhost:25565
+      run: cargo test real_server_tick_completion_is_red_and_green -- --ignored --nocapture
+      timeout-minutes: 2
+
     - name: Run accepted-command positive control
       run: cargo run -- tests/command_receipts/valid_fill.json --server localhost:25565 --verbose
 

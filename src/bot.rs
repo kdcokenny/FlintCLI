@@ -496,6 +496,14 @@ impl TestBot {
         }
     }
 
+    pub(crate) fn ensure_connected(&self, operation: &str) -> Result<()> {
+        match &self.in_game {
+            Some(in_game) if in_game.load(Ordering::SeqCst) => Ok(()),
+            Some(_) => anyhow::bail!("server disconnected while waiting for {operation}"),
+            None => anyhow::bail!("bot is not connected while waiting for {operation}"),
+        }
+    }
+
     pub fn send_command(&self, command: &str) -> Result<()> {
         let client_guard = self.get_client()?;
         let client = client_guard
